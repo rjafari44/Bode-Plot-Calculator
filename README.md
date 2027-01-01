@@ -9,6 +9,8 @@
 
 ### Features
 
+- **Type the whole transfer function on one line**, such as `50/(s(s + 1)(s + 5))`
+- **The gain is optional**: leave it out if you don't know it, and it counts as 1
 - Accepts expressions in **factored**, **distributed**, or **mixed** form, with optional asterisks and powers such as `(s + 1)^2`
 - **Draggable poles and zeros**: move one on the map and the magnitude, phase, filter type, and margins update. Complex poles and zeros move as a pair
 - **Gain and phase margins**, marked on the plots at the frequency where each is measured
@@ -33,47 +35,54 @@ pip install -r requirements.txt
 
 ### How to Run
 
-With prompts:
-
 ```bash
 ./run.sh
 ```
 
+It asks for your transfer function, then for the gain. Press Enter at the gain if you don't know it.
+
 In one line:
 
 ```bash
-./run.sh "50" "s(s + 1)(s + 5)"
+./run.sh "50/(s(s + 1)(s + 5))"
+```
+
+With a gain:
+
+```bash
+./run.sh "1/(s(s + 1)(s + 5))" --gain 50
 ```
 
 Saving an image instead of opening a window:
 
 ```bash
-./run.sh "50" "s(s + 1)(s + 5)" --save plot.png
+./run.sh "50/(s(s + 1)(s + 5))" --save plot.png
 ```
 
 ---
 
 ### Input Format
 
-The numerator and denominator are entered separately, so the slash between them is never typed.
+Write the numerator, a slash, then the denominator. Put parentheses around the denominator if it has more than one part. You can also leave out the slash and enter the denominator when asked. Each side can be:
 
 - **Factored**: `0.2(s + 10)(s + 2)`, `s(s + 2)`, `(s + 1)^2`
 - **Distributed**: `0.2s + 2`, `s^5 + 5s^4 + 3s + 1`
 - **Mixed**: `0.2(s + 10)(s^2 + 3s + 2)`
 
-Missing powers are filled in automatically, and `0.2*(s+10)` and `0.2(s+10)` are treated identically.
+You can write `K` for an unknown gain, as in `K/(s + 5)`, and divide by a number, as in `1/(s/10 + 1)`. Missing powers are filled in automatically, and `0.2*(s+10)` and `0.2(s+10)` are treated identically.
 
 ---
 
 ### Example
 
-For the transfer function:
+For this transfer function, with the gain entered as 1:
 
 $$H(s) = \frac{50}{s(s + 1)(s + 5)}$$
 
 ```
 Parsed numerator coefficients:   [50.0]
 Parsed denominator coefficients: [1.0, 6.0, 5.0, 0.0]
+Gain K: 1
 
 Detected filter type: Integrator / Low-Pass
 Stability: Marginally Stable
@@ -81,6 +90,8 @@ Phase Margin: -10.5° at 2.86 rad/s   |   Gain Margin: -4.4 dB at 2.24 rad/s
 ```
 
 Both margins are negative, so this system would be unstable if it were put in a feedback loop as it is. Lowering the gain by more than 4.4 dB fixes that.
+
+**If the gain is unknown**, the plot's shape, the phase, and the filter type are still right, because a positive gain only slides the magnitude curve up or down. The height of that curve and both margins do depend on the real gain. With K left at 1, the gain margin tells you how many dB of gain you could add before a feedback loop goes unstable.
 
 ---
 

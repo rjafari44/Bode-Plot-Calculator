@@ -27,6 +27,12 @@ def parse_distributed(expr, scalar=1.0):
     for term in terms:
         term = term.strip('*')      # Remove any stray asterisks at the edges of the term
 
+        # A term can be divided by a number, as in the s/10 of '(s/10 + 1)'
+        divisor = 1.0
+        division = re.fullmatch(r'(.+)/(\d*\.?\d+)', term)
+        if division:
+            term, divisor = division.group(1), float(division.group(2))
+
         if 's' in term:
             # Term contains 's', so split around it to get the coefficient and exponent
             parts = term.split('s')
@@ -47,7 +53,7 @@ def parse_distributed(expr, scalar=1.0):
             coeff = float(term)
             power = 0
 
-        parsed[power] = parsed.get(power, 0) + coeff   # Accumulate in case of duplicate powers
+        parsed[power] = parsed.get(power, 0) + coeff / divisor   # Accumulate in case of duplicate powers
     
     max_power = max(parsed.keys()) if parsed else 0     # Highest power present in the expression
 
@@ -123,6 +129,62 @@ def parse_expression(expr):
     return poly.tolist()    # Return as plain list for use with scipy.signal
 
 
+def unwrap(expr):
+    """Take off parentheses that wrap the whole expression: '(s(s+1))' becomes 's(s+1)'."""
+    while expr.startswith('('):
+        depth = 0
+        for i, char in enumerate(expr):
+            depth += (char == '(') - (char == ')')
+            if depth == 0:
+                break
+        if i != len(expr) - 1:      # The first '(' closes before the end, so it belongs to one factor
+            break
+        expr = expr[1:-1]
+    return expr
+
+
+def split_transfer_function(text):
+    """
+    Split a whole transfer function at its main slash and return (numerator, denominator) as text.
+    'K(s + 10) / (s(s + 2))' becomes ('(s+10)', 's(s+2)'). With no slash, the denominator is None.
+    A letter K may stand in for the gain. It is taken out because the gain is entered on its own.
+    """
+    expr = text.replace(' ', '').replace('**', '^').replace('k', 'K')
+    expr = unwrap(re.sub(r'^[A-Za-z]\(s\)=', '', expr))    # Allow 'H(s) = ...' to be pasted as is
+
+    slashes, depth = [], 0
+    for i, char in enumerate(expr):
+        depth += (char == '(') - (char == ')')
+        if depth < 0:
+            raise ValueError("there is a closing parenthesis without an opening one")
+        if char == '/' and depth == 0:
+            slashes.append(i)
+    if depth:
+        raise ValueError("a closing parenthesis is missing")
+    if len(slashes) > 1:
+        raise ValueError("use one main slash, and put parentheses around everything under it")
+
+    num, den = (expr[:slashes[0]], expr[slashes[0] + 1:]) if slashes else (expr, None)
+    if not num or den == '':
+        raise ValueError("one side of the slash is empty")
+    num = unwrap(num)
+
+    if 'K' in num:
+        outside = num.lstrip('+-')
+        while '(' in outside:                       # Blank out the parentheses to look only at what is outside them
+            outside, count = re.subn(r'\([^()]*\)', '#', outside)
+            if not count:
+                break
+        if num.count('K') > 1 or 'K' not in outside or '+' in outside or '-' in outside:
+            raise ValueError("K can only multiply the whole numerator, like K(s + 10)")
+        num = re.sub(r'\*?K\*?', '', num)
+        if num in ('', '+', '-'):
+            num += '1'
+    if den and 'K' in den:
+        raise ValueError("K needs to be in the numerator")
+    return num, unwrap(den) if den else None
+
+
 def roots_of(coeffs):
     """Return the roots of a polynomial as a list, with tiny rounding errors cleaned up."""
     roots = np.roots(coeffs)
@@ -136,12 +198,14 @@ class System:
     Storing it this way is what lets a pole or zero be dragged and the plots redrawn.
     """
 
-    def __init__(self, num_coeffs, den_coeffs):
+    def __init__(self, num_coeffs, den_coeffs, gain=1.0):
         num = np.trim_zeros(np.atleast_1d(num_coeffs), 'f')     # Drop zero coefficients at the front
         den = np.trim_zeros(np.atleast_1d(den_coeffs), 'f')
         if len(num) == 0 or len(den) == 0:
             raise ValueError("the numerator and denominator can't be zero")
-        self.gain = num[0] / den[0]
+        if not np.isfinite(gain) or gain == 0:
+            raise ValueError("the gain needs to be a number other than 0")
+        self.gain = gain * num[0] / den[0]          # The gain multiplies whatever was typed
         self.zeros = roots_of(num)
         self.poles = roots_of(den)
 
@@ -347,55 +411,91 @@ def describe_margins(phase_margin, gain_margin):
     return f"Phase Margin: {pm}   |   Gain Margin: {gm}"
 
 
-def prompt_expression(label, example):
+def prompt(label, read):
     """
-    Repeatedly prompt the user for a polynomial expression until it parses
-    successfully. Prints a clean error block on failure and asks again.
+    Repeatedly prompt the user until the answer can be read.
+    Prints a clean error block on failure and asks again.
     """
     while True:
-        raw = input(f"{label} [e.g. {example}]: ")      # Display label and example to guide input
+        raw = input(label)
         try:
-            coeffs = parse_expression(raw)              # Attempt to parse the entered expression
-            if not any(coeffs):
-                raise ValueError("the expression can't be zero")
-            return coeffs                               # Return on success, exiting the loop
-        except Exception:
+            return read(raw)                            # Return on success, exiting the loop
+        except Exception as error:
             print()
             print("  ----------------------------------------")
-            print("  Error: could not parse expression.")
+            print("  Error: could not read that.")
+            print(f"  {error}")
             print("  Double-check your typing and try again.")
             print("  ----------------------------------------")
             print()                                     # Clean visual separation before re-prompt
 
 
+def read_polynomial(text):
+    """Parse one side of the transfer function, and reject zero."""
+    coeffs = parse_expression(text)
+    if not any(coeffs):
+        raise ValueError("neither side can be zero")
+    return coeffs
+
+
+def read_transfer_function(text):
+    """Parse 'numerator / denominator' into two coefficient lists. The second is None if there was no slash."""
+    num, den = split_transfer_function(text)
+    return read_polynomial(num), read_polynomial(den) if den else None
+
+
+def read_gain(text):
+    """Parse the gain. A blank answer means it isn't known, and returns None."""
+    if not text.strip():
+        return None
+    gain = float(text)
+    if not np.isfinite(gain) or gain == 0:
+        raise ValueError("the gain needs to be a number other than 0")
+    return gain
+
+
 def main():
     options = argparse.ArgumentParser(description="Draw the Bode plot of a transfer function H(s).")
-    options.add_argument('numerator', nargs='?', help='e.g. "0.2(s + 10)"')
-    options.add_argument('denominator', nargs='?', help='e.g. "s(s + 2)"')
+    options.add_argument('transfer_function', nargs='?', help='e.g. "50 / (s(s + 1)(s + 5))"')
+    options.add_argument('denominator', nargs='?', help='only if the first expression is just the numerator')
+    options.add_argument('--gain', type=float, help='gain K that multiplies the transfer function (1 if left out)')
     options.add_argument('--save', metavar='FILE', help='save the plot as an image instead of opening a window')
     args = options.parse_args()
 
-    if args.numerator and args.denominator:
-        # Both expressions were given on the command line, so there is nothing to ask
+    if args.transfer_function:
+        # Everything was given on the command line, so there is nothing to ask
+        gain = args.gain
         try:
-            numerator_coeffs = parse_expression(args.numerator)
-            denominator_coeffs = parse_expression(args.denominator)
-            system = System(numerator_coeffs, denominator_coeffs)
+            numerator_coeffs, denominator_coeffs = read_transfer_function(args.transfer_function)
+            if args.denominator:
+                if denominator_coeffs:
+                    raise ValueError("the denominator was given twice")
+                denominator_coeffs = read_polynomial(unwrap(args.denominator.replace(' ', '')))
+            denominator_coeffs = denominator_coeffs or [1.0]
+            system = System(numerator_coeffs, denominator_coeffs, 1.0 if gain is None else gain)
         except Exception as error:
             options.error(f"could not read that transfer function: {error}")
     else:
-        # --- Prompt the user for numerator and denominator expressions ---
-        print("\nEnter the numerator and denominator as expressions.")
-        print("  Factored form:     0.2(s + 10)(s^2 + 2s + 5)   or   s(s + 2)")
-        print("  Distributed form:  s^5 + 5s^4 + 3s + 1         or   0.2s + 2")
-        print("  Mixed:             (s^2 + 2s + 5)(s + 1)")
-        print("  Asterisks are optional in all cases.\n")
-        numerator_coeffs   = prompt_expression("Numerator  ", "0.2(s + 10)")
-        denominator_coeffs = prompt_expression("Denominator", "s^3 + 5s^2 + 2s + 1")
-        system = System(numerator_coeffs, denominator_coeffs)
+        # --- Prompt the user for the transfer function ---
+        print("\nEnter your transfer function on one line.")
+        print("  For example:  50 / (s(s + 1)(s + 5))   or   (0.2s + 2) / (s^2 + 2s)")
+        print("  Asterisks are optional.\n")
+        numerator_coeffs, denominator_coeffs = prompt("H(s) = ", read_transfer_function)
+        if denominator_coeffs is None:                  # No slash, so the other half may still be coming
+            denominator_coeffs = prompt("Denominator [press Enter if there isn't one]: ",
+                                        lambda text: read_polynomial(unwrap(text.replace(' ', '')) or '1'))
+        gain = args.gain
+        if gain is None:
+            gain = prompt("Gain K [press Enter if you don't know it]: ", read_gain)
+        system = System(numerator_coeffs, denominator_coeffs, 1.0 if gain is None else gain)
 
     print(f"\nParsed numerator coefficients:   {numerator_coeffs}")     # Confirm parsed numerator
-    print(f"Parsed denominator coefficients: {denominator_coeffs}\n")   # Confirm parsed denominator
+    print(f"Parsed denominator coefficients: {denominator_coeffs}")     # Confirm parsed denominator
+    if gain is None:
+        print("Gain K: not given, so it counts as 1. The shape and the phase are right either way,")
+        print("        but the height of the magnitude plot and both margins depend on the real K.\n")
+    else:
+        print(f"Gain K: {gain:g}\n")
     print(f"Detected filter type: {classify_filter(system)}")
     print(f"Stability: {stability(system)}")
     print(describe_margins(*find_margins(system)) + "\n")

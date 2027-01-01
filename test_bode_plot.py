@@ -6,7 +6,7 @@ import matplotlib
 matplotlib.use('Agg')       # Draw without opening a window
 import numpy as np
 
-from bode_plot import BodeWindow, System, classify_filter, find_margins, parse_expression, stability
+from bode_plot import BodeWindow, System, classify_filter, find_margins, parse_expression, read_transfer_function, stability
 
 
 def make(num, den):
@@ -26,6 +26,7 @@ class Parsing(unittest.TestCase):
             '2s(s + 1)': [2, 2, 0],
             '(s + 1)^2': [1, 2, 1],
             '-(s - 1)': [-1, 1],
+            '(s/10 + 1)': [0.1, 1],
             '(s**2 + 2s + 5)(s + 1)': [1, 3, 7, 5],
         }.items():
             with self.subTest(text):
@@ -35,6 +36,40 @@ class Parsing(unittest.TestCase):
         for text in ('', 's +', '(s + 1', 'x + 1', '(s + 1) + 5', 's2 + 1', 's^1.5'):
             with self.subTest(text), self.assertRaises(Exception):
                 parse_expression(text)
+
+
+class WholeTransferFunction(unittest.TestCase):
+    def test_valid_inputs(self):
+        for text, num, den in (
+            ('10/(s + 5)', [10], [1, 5]),
+            ('H(s) = 10 / (s + 5)', [10], [1, 5]),
+            ('50/(s(s + 1)(s + 5))', [50], [1, 6, 5, 0]),
+            ('(s^2 + 100)/(s^2 + 6s + 100)', [1, 0, 100], [1, 6, 100]),
+            ('1/(s/10 + 1)', [1], [0.1, 1]),
+            ('K/(s + 5)', [1], [1, 5]),
+            ('-K/(s + 5)', [-1], [1, 5]),
+            ('K(s + 10)/(s(s + 2))', [1, 10], [1, 2, 0]),
+            ('5K(s + 1)/(s + 2)', [5, 5], [1, 2]),
+            ('(10/(s + 5))', [10], [1, 5]),
+        ):
+            with self.subTest(text):
+                result = read_transfer_function(text)
+                np.testing.assert_allclose(result[0], num)
+                np.testing.assert_allclose(result[1], den)
+        self.assertEqual(read_transfer_function('s + 5'), ([1, 5], None))
+
+    def test_typos_are_rejected(self):
+        for text in ('', '10/', '/(s + 5)', '1/s/2', '10/(s + 5', '10)/(s + 5)', '(s + K)/(s + 1)', 's + K', '1/(Ks + 1)', '0/(s + 1)'):
+            with self.subTest(text), self.assertRaises(ValueError):
+                read_transfer_function(text)
+
+    def test_gain_only_shifts_the_magnitude(self):
+        w = np.logspace(-1, 2, 50)
+        num, den = read_transfer_function('50/(s(s + 1)(s + 5))')
+        mag, phase = System(num, den).bode(w)
+        louder, same_phase = System(num, den, gain=10).bode(w)
+        np.testing.assert_allclose(louder, mag + 20)
+        np.testing.assert_allclose(same_phase, phase)
 
 
 class Analysis(unittest.TestCase):
